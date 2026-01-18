@@ -373,14 +373,10 @@ int system_init(void)
 		if (genl_connect(sock_genl) == 0) {
 			ethtool_family = genl_ctrl_resolve(sock_genl, "ethtool");
 			if (ethtool_family < 0) {
-				netifd_log_message(L_NOTICE, "PSE: ethtool genetlink family not found");
 				nl_socket_free(sock_genl);
 				sock_genl = NULL;
-			} else {
-				netifd_log_message(L_NOTICE, "PSE: genetlink ethtool family=%d", ethtool_family);
 			}
 		} else {
-			netifd_log_message(L_NOTICE, "PSE: genetlink connect failed");
 			nl_socket_free(sock_genl);
 			sock_genl = NULL;
 		}
@@ -2226,53 +2222,131 @@ static int cb_pse_get_reply(struct nl_msg *msg, void *arg)
 	return NL_OK;
 }
 
+struct pse_get_cb_data {
+	struct pse_reply_data *data;
+	int pending;
+	int err;
+};
+
+static int cb_pse_get_ack(struct nl_msg *msg, void *arg)
+{
+	struct pse_get_cb_data *cb_data = arg;
+	cb_data->pending = 0;
+	return NL_STOP;
+}
+
+static int cb_pse_get_error(struct sockaddr_nl *nla, struct nlmsgerr *nlerr, void *arg)
+{
+	struct pse_get_cb_data *cb_data = arg;
+	cb_data->pending = 0;
+	cb_data->err = nlerr->error;
+	return NL_STOP;
+}
+
+static int cb_pse_get_valid_wrapper(struct nl_msg *msg, void *arg)
+{
+	struct pse_get_cb_data *cb_data = arg;
+	return cb_pse_get_reply(msg, cb_data->data);
+}
+
 static int system_pse_get(struct device *dev, struct pse_reply_data *data)
 {
 	struct nl_msg *msg;
 	struct nlattr *hdr;
+	struct nl_cb *cb;
+	struct pse_get_cb_data cb_data;
 	int ret;
 
 	memset(data, 0, sizeof(*data));
 
-	if (!sock_genl || ethtool_family < 0)
+	if (!sock_genl || ethtool_family < 0) {
 		return -EOPNOTSUPP;
+	}
+
+	cb = nl_cb_alloc(NL_CB_DEFAULT);
+	if (!cb)
+		return -ENOMEM;
 
 	msg = nlmsg_alloc();
-	if (!msg)
+	if (!msg) {
+		nl_cb_put(cb);
 		return -ENOMEM;
+	}
 
 	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
 			 0, 0, ETHTOOL_MSG_PSE_GET, 1)) {
 		nlmsg_free(msg);
+		nl_cb_put(cb);
 		return -ENOMEM;
 	}
 
 	hdr = nla_nest_start(msg, ETHTOOL_A_PSE_HEADER);
 	if (!hdr) {
 		nlmsg_free(msg);
+		nl_cb_put(cb);
 		return -ENOMEM;
 	}
 	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
 	nla_nest_end(msg, hdr);
 
-	nl_socket_modify_cb(sock_genl, NL_CB_VALID, NL_CB_CUSTOM, cb_pse_get_reply, data);
+	cb_data.data = data;
+	cb_data.pending = 1;
+	cb_data.err = 0;
+
+	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_pse_get_valid_wrapper, &cb_data);
+	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_pse_get_ack, &cb_data);
+	nl_cb_err(cb, NL_CB_CUSTOM, cb_pse_get_error, &cb_data);
 
 	ret = nl_send_auto_complete(sock_genl, msg);
 	nlmsg_free(msg);
-	if (ret < 0)
+	if (ret < 0) {
+		nl_cb_put(cb);
 		return ret;
+	}
 
-	ret = nl_recvmsgs_default(sock_genl);
-	if (ret < 0)
-		return ret;
+	while (cb_data.pending > 0) {
+		ret = nl_recvmsgs(sock_genl, cb);
+		if (ret < 0) {
+			cb_data.pending = 0;
+			cb_data.err = ret;
+		}
+	}
+
+	nl_cb_put(cb);
+
+	if (cb_data.err) {
+		return cb_data.err;
+	}
 
 	return data->valid ? 0 : -EOPNOTSUPP;
+}
+
+struct pse_set_cb_data {
+	int pending;
+	int err;
+};
+
+static int cb_pse_set_ack(struct nl_msg *msg, void *arg)
+{
+	struct pse_set_cb_data *cb_data = arg;
+	cb_data->pending = 0;
+	return NL_STOP;
+}
+
+static int cb_pse_set_error(struct sockaddr_nl *nla, struct nlmsgerr *nlerr, void *arg)
+{
+	struct pse_set_cb_data *cb_data = arg;
+	cb_data->pending = 0;
+	cb_data->err = nlerr->error;
+	return NL_STOP;
 }
 
 static int system_pse_set(struct device *dev, struct device_settings *s)
 {
 	struct nl_msg *msg;
 	struct nlattr *hdr;
+	struct nl_cb *cb;
+	struct pse_set_cb_data cb_data;
 	int ret;
 	bool has_pse_settings = false;
 
@@ -2287,19 +2361,27 @@ static int system_pse_set(struct device *dev, struct device_settings *s)
 		return -EOPNOTSUPP;
 	}
 
-	msg = nlmsg_alloc();
-	if (!msg)
+	cb = nl_cb_alloc(NL_CB_DEFAULT);
+	if (!cb)
 		return -ENOMEM;
+
+	msg = nlmsg_alloc();
+	if (!msg) {
+		nl_cb_put(cb);
+		return -ENOMEM;
+	}
 
 	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
 			 0, 0, ETHTOOL_MSG_PSE_SET, 1)) {
 		nlmsg_free(msg);
+		nl_cb_put(cb);
 		return -ENOMEM;
 	}
 
 	hdr = nla_nest_start(msg, ETHTOOL_A_PSE_HEADER);
 	if (!hdr) {
 		nlmsg_free(msg);
+		nl_cb_put(cb);
 		return -ENOMEM;
 	}
 	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
@@ -2310,8 +2392,6 @@ static int system_pse_set(struct device *dev, struct device_settings *s)
 			    s->pse ? ETHTOOL_C33_PSE_ADMIN_STATE_ENABLED :
 				     ETHTOOL_C33_PSE_ADMIN_STATE_DISABLED);
 		has_pse_settings = true;
-		netifd_log_message(L_NOTICE, "PSE: setting c33 admin %s for %s",
-				   s->pse ? "enabled" : "disabled", dev->ifname);
 	}
 
 	if (s->flags & DEV_OPT_PSE_PODL) {
@@ -2333,20 +2413,37 @@ static int system_pse_set(struct device *dev, struct device_settings *s)
 
 	if (!has_pse_settings) {
 		nlmsg_free(msg);
+		nl_cb_put(cb);
 		return 0;
 	}
+
+	cb_data.pending = 1;
+	cb_data.err = 0;
+
+	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_pse_set_ack, &cb_data);
+	nl_cb_err(cb, NL_CB_CUSTOM, cb_pse_set_error, &cb_data);
 
 	ret = nl_send_auto_complete(sock_genl, msg);
 	nlmsg_free(msg);
 	if (ret < 0) {
 		netifd_log_message(L_WARNING, "PSE: send failed for %s: %d", dev->ifname, ret);
+		nl_cb_put(cb);
 		return ret;
 	}
 
-	ret = nl_recvmsgs_default(sock_genl);
-	if (ret < 0) {
-		netifd_log_message(L_WARNING, "PSE: recv failed for %s: %d", dev->ifname, ret);
-		return ret;
+	while (cb_data.pending > 0) {
+		ret = nl_recvmsgs(sock_genl, cb);
+		if (ret < 0) {
+			cb_data.pending = 0;
+			cb_data.err = ret;
+		}
+	}
+
+	nl_cb_put(cb);
+
+	if (cb_data.err) {
+		netifd_log_message(L_WARNING, "PSE: set failed for %s: %d", dev->ifname, cb_data.err);
+		return cb_data.err;
 	}
 
 	return 0;
