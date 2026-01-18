@@ -73,7 +73,25 @@
 #include <netlink/msg.h>
 #include <netlink/attr.h>
 #include <netlink/socket.h>
+#include <netlink/genl/genl.h>
+#include <netlink/genl/ctrl.h>
 #include <libubox/uloop.h>
+
+#include <linux/ethtool_netlink.h>
+
+/*
+ * PSE netlink attributes added in kernel 6.17 - not yet in our headers.
+ * TODO: Remove these definitions once we upgrade to kernel >= 6.17 or
+ * backport the newer version of linux/ethtool_netlink.h
+ */
+#ifndef ETHTOOL_A_PSE_PW_D_ID
+#define ETHTOOL_A_PSE_PW_D_ID		14	/* u32 */
+#define ETHTOOL_A_PSE_PRIO_MAX		15	/* u32 */
+#define ETHTOOL_A_PSE_PRIO		16	/* u32 */
+/* Override ETHTOOL_A_PSE_MAX to include new attributes */
+#undef ETHTOOL_A_PSE_MAX
+#define ETHTOOL_A_PSE_MAX		ETHTOOL_A_PSE_PRIO
+#endif
 
 #include "netifd.h"
 #include "device.h"
@@ -88,6 +106,8 @@ struct event_socket {
 
 static int sock_ioctl = -1;
 static struct nl_sock *sock_rtnl = NULL;
+static struct nl_sock *sock_genl = NULL;
+static int ethtool_family = -1;
 
 static int cb_rtnl_event(struct nl_msg *msg, void *arg);
 static void handle_hotplug_event(struct uloop_fd *u, unsigned int events);
@@ -346,6 +366,25 @@ int system_init(void)
 	sock_rtnl = create_socket(NETLINK_ROUTE, 0);
 	if (!sock_rtnl)
 		return -1;
+
+	/* Prepare genetlink socket for ethtool PSE control (optional) */
+	sock_genl = nl_socket_alloc();
+	if (sock_genl) {
+		if (genl_connect(sock_genl) == 0) {
+			ethtool_family = genl_ctrl_resolve(sock_genl, "ethtool");
+			if (ethtool_family < 0) {
+				netifd_log_message(L_NOTICE, "PSE: ethtool genetlink family not found");
+				nl_socket_free(sock_genl);
+				sock_genl = NULL;
+			} else {
+				netifd_log_message(L_NOTICE, "PSE: genetlink ethtool family=%d", ethtool_family);
+			}
+		} else {
+			netifd_log_message(L_NOTICE, "PSE: genetlink connect failed");
+			nl_socket_free(sock_genl);
+			sock_genl = NULL;
+		}
+	}
 
 	if (!create_event_socket(&rtnl_event, NETLINK_ROUTE, cb_rtnl_event))
 		return -1;
@@ -2134,6 +2173,185 @@ system_set_ethtool_eee_settings(struct device *dev, struct device_settings *s)
 		netifd_log_message(L_WARNING, "cannot set eee %d for device %s", s->eee, dev->ifname);
 }
 
+/* PSE (Power Sourcing Equipment) genetlink functions */
+struct pse_reply_data {
+	bool valid;
+	uint32_t c33_admin_state;
+	uint32_t c33_pw_status;
+	uint32_t c33_pw_class;
+	uint32_t c33_actual_pw;
+	uint32_t c33_avail_pw_limit;
+	uint32_t podl_admin_state;
+	uint32_t podl_pw_status;
+	uint32_t pse_prio_max;
+	uint32_t pse_prio;
+};
+
+static int cb_pse_get_reply(struct nl_msg *msg, void *arg)
+{
+	struct pse_reply_data *data = arg;
+	struct nlmsghdr *nlh = nlmsg_hdr(msg);
+	struct nlattr *tb[ETHTOOL_A_PSE_MAX + 1];
+	struct genlmsghdr *ghdr;
+
+	if (nlh->nlmsg_type != ethtool_family)
+		return NL_SKIP;
+
+	ghdr = nlmsg_data(nlh);
+	if (nla_parse(tb, ETHTOOL_A_PSE_MAX, genlmsg_attrdata(ghdr, 0),
+		      genlmsg_attrlen(ghdr, 0), NULL) < 0)
+		return NL_SKIP;
+
+	data->valid = true;
+
+	if (tb[ETHTOOL_A_C33_PSE_ADMIN_STATE])
+		data->c33_admin_state = nla_get_u32(tb[ETHTOOL_A_C33_PSE_ADMIN_STATE]);
+	if (tb[ETHTOOL_A_C33_PSE_PW_D_STATUS])
+		data->c33_pw_status = nla_get_u32(tb[ETHTOOL_A_C33_PSE_PW_D_STATUS]);
+	if (tb[ETHTOOL_A_C33_PSE_PW_CLASS])
+		data->c33_pw_class = nla_get_u32(tb[ETHTOOL_A_C33_PSE_PW_CLASS]);
+	if (tb[ETHTOOL_A_C33_PSE_ACTUAL_PW])
+		data->c33_actual_pw = nla_get_u32(tb[ETHTOOL_A_C33_PSE_ACTUAL_PW]);
+	if (tb[ETHTOOL_A_C33_PSE_AVAIL_PW_LIMIT])
+		data->c33_avail_pw_limit = nla_get_u32(tb[ETHTOOL_A_C33_PSE_AVAIL_PW_LIMIT]);
+	if (tb[ETHTOOL_A_PODL_PSE_ADMIN_STATE])
+		data->podl_admin_state = nla_get_u32(tb[ETHTOOL_A_PODL_PSE_ADMIN_STATE]);
+	if (tb[ETHTOOL_A_PODL_PSE_PW_D_STATUS])
+		data->podl_pw_status = nla_get_u32(tb[ETHTOOL_A_PODL_PSE_PW_D_STATUS]);
+	if (tb[ETHTOOL_A_PSE_PRIO_MAX])
+		data->pse_prio_max = nla_get_u32(tb[ETHTOOL_A_PSE_PRIO_MAX]);
+	if (tb[ETHTOOL_A_PSE_PRIO])
+		data->pse_prio = nla_get_u32(tb[ETHTOOL_A_PSE_PRIO]);
+
+	return NL_OK;
+}
+
+static int system_pse_get(struct device *dev, struct pse_reply_data *data)
+{
+	struct nl_msg *msg;
+	struct nlattr *hdr;
+	int ret;
+
+	memset(data, 0, sizeof(*data));
+
+	if (!sock_genl || ethtool_family < 0)
+		return -EOPNOTSUPP;
+
+	msg = nlmsg_alloc();
+	if (!msg)
+		return -ENOMEM;
+
+	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
+			 0, 0, ETHTOOL_MSG_PSE_GET, 1)) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+
+	hdr = nla_nest_start(msg, ETHTOOL_A_PSE_HEADER);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
+	nla_nest_end(msg, hdr);
+
+	nl_socket_modify_cb(sock_genl, NL_CB_VALID, NL_CB_CUSTOM, cb_pse_get_reply, data);
+
+	ret = nl_send_auto_complete(sock_genl, msg);
+	nlmsg_free(msg);
+	if (ret < 0)
+		return ret;
+
+	ret = nl_recvmsgs_default(sock_genl);
+	if (ret < 0)
+		return ret;
+
+	return data->valid ? 0 : -EOPNOTSUPP;
+}
+
+static int system_pse_set(struct device *dev, struct device_settings *s)
+{
+	struct nl_msg *msg;
+	struct nlattr *hdr;
+	int ret;
+	bool has_pse_settings = false;
+
+	uint64_t pse_flags = s->flags & (DEV_OPT_PSE | DEV_OPT_PSE_PODL |
+					 DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY);
+
+	if (!pse_flags)
+		return 0;
+
+	if (!sock_genl || ethtool_family < 0) {
+		netifd_log_message(L_WARNING, "PSE: genetlink not available for %s", dev->ifname);
+		return -EOPNOTSUPP;
+	}
+
+	msg = nlmsg_alloc();
+	if (!msg)
+		return -ENOMEM;
+
+	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
+			 0, 0, ETHTOOL_MSG_PSE_SET, 1)) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+
+	hdr = nla_nest_start(msg, ETHTOOL_A_PSE_HEADER);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
+	nla_nest_end(msg, hdr);
+
+	if (s->flags & DEV_OPT_PSE) {
+		nla_put_u32(msg, ETHTOOL_A_C33_PSE_ADMIN_CONTROL,
+			    s->pse ? ETHTOOL_C33_PSE_ADMIN_STATE_ENABLED :
+				     ETHTOOL_C33_PSE_ADMIN_STATE_DISABLED);
+		has_pse_settings = true;
+		netifd_log_message(L_NOTICE, "PSE: setting c33 admin %s for %s",
+				   s->pse ? "enabled" : "disabled", dev->ifname);
+	}
+
+	if (s->flags & DEV_OPT_PSE_PODL) {
+		nla_put_u32(msg, ETHTOOL_A_PODL_PSE_ADMIN_CONTROL,
+			    s->pse_podl ? ETHTOOL_PODL_PSE_ADMIN_STATE_ENABLED :
+					  ETHTOOL_PODL_PSE_ADMIN_STATE_DISABLED);
+		has_pse_settings = true;
+	}
+
+	if (s->flags & DEV_OPT_PSE_POWER_LIMIT) {
+		nla_put_u32(msg, ETHTOOL_A_C33_PSE_AVAIL_PW_LIMIT, s->pse_power_limit);
+		has_pse_settings = true;
+	}
+
+	if (s->flags & DEV_OPT_PSE_PRIORITY) {
+		nla_put_u32(msg, ETHTOOL_A_PSE_PRIO, s->pse_priority);
+		has_pse_settings = true;
+	}
+
+	if (!has_pse_settings) {
+		nlmsg_free(msg);
+		return 0;
+	}
+
+	ret = nl_send_auto_complete(sock_genl, msg);
+	nlmsg_free(msg);
+	if (ret < 0) {
+		netifd_log_message(L_WARNING, "PSE: send failed for %s: %d", dev->ifname, ret);
+		return ret;
+	}
+
+	ret = nl_recvmsgs_default(sock_genl);
+	if (ret < 0) {
+		netifd_log_message(L_WARNING, "PSE: recv failed for %s: %d", dev->ifname, ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static void
 system_set_ethtool_settings(struct device *dev, struct device_settings *s)
 {
@@ -2152,6 +2370,10 @@ system_set_ethtool_settings(struct device *dev, struct device_settings *s)
 
 	if (s->flags & DEV_OPT_EEE)
 		system_set_ethtool_eee_settings(dev, s);
+
+	/* Apply PSE (PoE) settings if configured */
+	if (s->flags & (DEV_OPT_PSE | DEV_OPT_PSE_PODL | DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY))
+		system_pse_set(dev, s);
 
 	memset(&ecmd, 0, sizeof(ecmd));
 	ecmd.req.cmd = ETHTOOL_GLINKSETTINGS;
@@ -3206,6 +3428,110 @@ system_if_dump_info(struct device *dev, struct blob_buf *b)
 		ethtool_feature_value(dev->ifname, "hw-tc-offload"));
 
 	system_add_devtype(b, dev->ifname);
+
+	/* Add PSE (PoE) status if available */
+	{
+		struct pse_reply_data pse_data;
+		if (system_pse_get(dev, &pse_data) == 0) {
+			void *pse_tbl = blobmsg_open_table(b, "pse");
+
+			/* C33 (Clause 33 PoE) status */
+			if (pse_data.c33_admin_state) {
+				const char *state = "unknown";
+				switch (pse_data.c33_admin_state) {
+				case ETHTOOL_C33_PSE_ADMIN_STATE_DISABLED:
+					state = "disabled";
+					break;
+				case ETHTOOL_C33_PSE_ADMIN_STATE_ENABLED:
+					state = "enabled";
+					break;
+				}
+				blobmsg_add_string(b, "c33-admin-state", state);
+			}
+
+			if (pse_data.c33_pw_status) {
+				const char *status = "unknown";
+				switch (pse_data.c33_pw_status) {
+				case ETHTOOL_C33_PSE_PW_D_STATUS_DISABLED:
+					status = "disabled";
+					break;
+				case ETHTOOL_C33_PSE_PW_D_STATUS_SEARCHING:
+					status = "searching";
+					break;
+				case ETHTOOL_C33_PSE_PW_D_STATUS_DELIVERING:
+					status = "delivering";
+					break;
+				case ETHTOOL_C33_PSE_PW_D_STATUS_TEST:
+					status = "test";
+					break;
+				case ETHTOOL_C33_PSE_PW_D_STATUS_FAULT:
+					status = "fault";
+					break;
+				case ETHTOOL_C33_PSE_PW_D_STATUS_OTHERFAULT:
+					status = "otherfault";
+					break;
+				}
+				blobmsg_add_string(b, "c33-power-status", status);
+			}
+
+			if (pse_data.c33_pw_class)
+				blobmsg_add_u32(b, "c33-power-class", pse_data.c33_pw_class);
+
+			if (pse_data.c33_actual_pw)
+				blobmsg_add_u32(b, "c33-actual-power", pse_data.c33_actual_pw);
+
+			if (pse_data.c33_avail_pw_limit)
+				blobmsg_add_u32(b, "c33-available-power-limit", pse_data.c33_avail_pw_limit);
+
+			/* PoDL (Power over Data Line) status */
+			if (pse_data.podl_admin_state) {
+				const char *state = "unknown";
+				switch (pse_data.podl_admin_state) {
+				case ETHTOOL_PODL_PSE_ADMIN_STATE_DISABLED:
+					state = "disabled";
+					break;
+				case ETHTOOL_PODL_PSE_ADMIN_STATE_ENABLED:
+					state = "enabled";
+					break;
+				}
+				blobmsg_add_string(b, "podl-admin-state", state);
+			}
+
+			if (pse_data.podl_pw_status) {
+				const char *status = "unknown";
+				switch (pse_data.podl_pw_status) {
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_DISABLED:
+					status = "disabled";
+					break;
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_SEARCHING:
+					status = "searching";
+					break;
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_DELIVERING:
+					status = "delivering";
+					break;
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_SLEEP:
+					status = "sleep";
+					break;
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_IDLE:
+					status = "idle";
+					break;
+				case ETHTOOL_PODL_PSE_PW_D_STATUS_ERROR:
+					status = "error";
+					break;
+				}
+				blobmsg_add_string(b, "podl-power-status", status);
+			}
+
+			/* Priority settings */
+			if (pse_data.pse_prio_max)
+				blobmsg_add_u32(b, "priority-max", pse_data.pse_prio_max);
+
+			if (pse_data.pse_prio)
+				blobmsg_add_u32(b, "priority", pse_data.pse_prio);
+
+			blobmsg_close_table(b, pse_tbl);
+		}
+	}
 
 	return 0;
 }
