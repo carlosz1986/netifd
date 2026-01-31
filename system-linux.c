@@ -80,9 +80,9 @@
 #include <linux/ethtool_netlink.h>
 
 /*
- * PSE netlink attributes added in kernel 6.17 - not yet in our headers.
- * TODO: Remove these definitions once we upgrade to kernel >= 6.17 or
- * backport the newer version of linux/ethtool_netlink.h
+ * PSE netlink attributes from kernel 6.17+ (backported via 627-01/627-02 patches).
+ * These definitions provide fallback values if compiling against older headers.
+ * The kernel must have PSE netlink support for these to work at runtime.
  */
 #ifndef ETHTOOL_A_PSE_PW_D_ID
 #define ETHTOOL_A_PSE_PW_D_ID		14	/* u32 */
@@ -2169,16 +2169,22 @@ system_set_ethtool_eee_settings(struct device *dev, struct device_settings *s)
 		netifd_log_message(L_WARNING, "cannot set eee %d for device %s", s->eee, dev->ifname);
 }
 
-/* PSE (Power Sourcing Equipment) genetlink functions */
+/*
+ * PSE (Power Sourcing Equipment) genetlink functions
+ * Uses ethtool netlink interface to get/set PoE port configuration
+ */
 struct pse_reply_data {
 	bool valid;
+	/* IEEE 802.3 Clause 33 (standard PoE) */
 	uint32_t c33_admin_state;
 	uint32_t c33_pw_status;
 	uint32_t c33_pw_class;
 	uint32_t c33_actual_pw;
 	uint32_t c33_avail_pw_limit;
+	/* IEEE 802.3 PoDL (Power over Data Line, e.g. single-pair Ethernet) */
 	uint32_t podl_admin_state;
 	uint32_t podl_pw_status;
+	/* Port priority for power budget management */
 	uint32_t pse_prio_max;
 	uint32_t pse_prio;
 };
@@ -2348,12 +2354,10 @@ static int system_pse_set(struct device *dev, struct device_settings *s)
 	struct nl_cb *cb;
 	struct pse_set_cb_data cb_data;
 	int ret;
-	bool has_pse_settings = false;
 
-	uint64_t pse_flags = s->flags & (DEV_OPT_PSE | DEV_OPT_PSE_PODL |
-					 DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY);
-
-	if (!pse_flags)
+	/* Early return if no PSE settings requested */
+	if (!(s->flags & (DEV_OPT_PSE | DEV_OPT_PSE_PODL |
+			  DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY)))
 		return 0;
 
 	if (!sock_genl || ethtool_family < 0) {
@@ -2387,35 +2391,21 @@ static int system_pse_set(struct device *dev, struct device_settings *s)
 	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
 	nla_nest_end(msg, hdr);
 
-	if (s->flags & DEV_OPT_PSE) {
+	if (s->flags & DEV_OPT_PSE)
 		nla_put_u32(msg, ETHTOOL_A_C33_PSE_ADMIN_CONTROL,
 			    s->pse ? ETHTOOL_C33_PSE_ADMIN_STATE_ENABLED :
 				     ETHTOOL_C33_PSE_ADMIN_STATE_DISABLED);
-		has_pse_settings = true;
-	}
 
-	if (s->flags & DEV_OPT_PSE_PODL) {
+	if (s->flags & DEV_OPT_PSE_PODL)
 		nla_put_u32(msg, ETHTOOL_A_PODL_PSE_ADMIN_CONTROL,
 			    s->pse_podl ? ETHTOOL_PODL_PSE_ADMIN_STATE_ENABLED :
 					  ETHTOOL_PODL_PSE_ADMIN_STATE_DISABLED);
-		has_pse_settings = true;
-	}
 
-	if (s->flags & DEV_OPT_PSE_POWER_LIMIT) {
+	if (s->flags & DEV_OPT_PSE_POWER_LIMIT)
 		nla_put_u32(msg, ETHTOOL_A_C33_PSE_AVAIL_PW_LIMIT, s->pse_power_limit);
-		has_pse_settings = true;
-	}
 
-	if (s->flags & DEV_OPT_PSE_PRIORITY) {
+	if (s->flags & DEV_OPT_PSE_PRIORITY)
 		nla_put_u32(msg, ETHTOOL_A_PSE_PRIO, s->pse_priority);
-		has_pse_settings = true;
-	}
-
-	if (!has_pse_settings) {
-		nlmsg_free(msg);
-		nl_cb_put(cb);
-		return 0;
-	}
 
 	cb_data.pending = 1;
 	cb_data.err = 0;
