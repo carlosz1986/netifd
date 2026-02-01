@@ -79,20 +79,6 @@
 
 #include <linux/ethtool_netlink.h>
 
-/*
- * PSE netlink attributes from kernel 6.17+ (backported via 627-01/627-02 patches).
- * These definitions provide fallback values if compiling against older headers.
- * The kernel must have PSE netlink support for these to work at runtime.
- */
-#ifndef ETHTOOL_A_PSE_PW_D_ID
-#define ETHTOOL_A_PSE_PW_D_ID		14	/* u32 */
-#define ETHTOOL_A_PSE_PRIO_MAX		15	/* u32 */
-#define ETHTOOL_A_PSE_PRIO		16	/* u32 */
-/* Override ETHTOOL_A_PSE_MAX to include new attributes */
-#undef ETHTOOL_A_PSE_MAX
-#define ETHTOOL_A_PSE_MAX		ETHTOOL_A_PSE_PRIO
-#endif
-
 #include "netifd.h"
 #include "device.h"
 #include "system.h"
